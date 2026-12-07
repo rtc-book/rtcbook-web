@@ -1,0 +1,447 @@
+{% extends "parody_web/base.html" %}
+{% load static %}
+{% comment %}
+The ARM emulator that section 1.6, the paper computer (rtcbook.org/yp), links to. Ported
+from the old Jekyll site: the same Unicorn (emulation) and Keystone (assembly)
+builds, with the site's own styles in place of Material Design Lite.
+{% endcomment %}
+{% block title %}ARM emulator — {{ book.title }}{% endblock %}
+{% block page_class %}wide{% endblock %}
+{% block head_extra %}
+<script defer src="https://unpkg.com/alpinejs@3.10.4/dist/cdn.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/unicorn.js/1.0/unicorn-arm.min.js" integrity="sha512-d5jN6QXLVadqfsRm6B4SDBxXPUTi+0Tix3oBKFq8+s2raF1iRgzMpLV/cvC7U922GNLyLNX3or/mpWf2CgrzvQ==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="https://cdn.jsdelivr.net/gh/AlexAltea/keystone.js@v0.9.1/dist/keystone.min.js" integrity="sha256-fAD48ds3iIocNWBJrn7B4z90FAFr1CCDbq8+/XUjKqI=" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<style>
+.emu-controls { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; margin: 1rem 0 1.5rem; }
+.emu-btn { font: inherit; font-family: var(--font-mono); padding: .3rem 1rem; border: 1px solid var(--accent); border-radius: 3px; background: var(--accent); color: #fff; cursor: pointer; }
+.emu-btn.secondary { background: transparent; color: var(--accent-ink); }
+.emu-grid { display: flex; flex-wrap: wrap; gap: 1.5rem; align-items: flex-start; }
+.emu-grid h2 { font-size: var(--fs-lg); margin: 0 0 .5rem; }
+.emu-row { display: flex; align-items: center; gap: .4rem; margin: .15rem 0; font-family: var(--font-mono); font-size: var(--fs-sm); }
+.emu-row.head { color: var(--ink-muted); }
+.emu-pc { width: 1.2rem; text-align: center; color: var(--accent-ink); }
+.emu-addr { width: 4.5rem; text-align: center; }
+.emu-mem { width: 7.5rem; }
+.emu-fmt { width: 7.5rem; }
+.emu-rep { width: 11rem; }
+.emu-reg-name { width: 2rem; }
+.emu-reg { width: 6rem; }
+.emu-flag { width: 1.6rem; text-align: center; }
+.emu-grid input, .emu-grid select, .emu-controls select { font: inherit; color: var(--ink); background: var(--paper-sunk); border: 1px solid var(--rule-mid); border-radius: 2px; padding: .1rem .3rem; }
+.emu-grid input.changed { background: var(--mark); color: #1c1b19; }
+.emu-grid input.bad { background: #c0392b; color: #fff; }
+</style>
+<script>
+  const PROGRAM_PATHS = {
+    sum: "{% static 'emulator/sum.json' %}",
+    fibonacci: "{% static 'emulator/fibonacci.json' %}",
+  };
+  /* Enter or Space steps the emulator, except while typing in a field or on a
+     focused button (which Space already presses). */
+  function emu_key(event, emu) {
+    if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(event.target.tagName)) return;
+    event.preventDefault();
+    emu.cycle();
+  }
+
+  class MemoryRow {
+    constructor(address, memory, format, representation) {
+      this.address = address;
+      this.memory = memory;
+      this.format = format;
+      this.representation = representation;
+      this.memory_error = false;
+      this.rep_error = false;
+      this.assembler = new ks.Keystone(ks.ARCH_ARM, ks.MODE_ARM);
+      this.highlight = false;
+    }
+    static format_byte(mem) {
+      return mem.toString(16).padStart(2, '0');
+    }
+    static format_memory(mem) {
+      return `${this.format_byte(mem[0])} ${this.format_byte(mem[1])} ${this.format_byte(mem[2])} ${this.format_byte(mem[3])}`
+    }
+    mem2uint() {
+      return parseInt(this.memory.split(' ').reduce((str, el) => el + str), 16);
+    }
+    mem2int() {
+      var val = this.mem2uint();
+      if (val >= Math.pow(2, 31)) {
+        return val - Math.pow(2, 32);
+      } else {
+        return val;
+      }
+    }
+    mem2ascii() {
+      return this.memory.split(' ').reduce((str, hex) => {
+        var val = parseInt(hex, 16);
+        if (val >= 32 && val <= 126) {
+          return str + String.fromCharCode(val);
+        } else {
+          return str + ".";
+        }
+      }, "");
+    }
+    change_rep() {
+      switch(this.format) {
+        case "asm":
+          this.representation = "";
+          break;
+        case "int":
+          this.representation = this.mem2int();
+          break;
+        case "uint":
+          this.representation = this.mem2uint();
+          break;
+        case "ascii":
+          this.representation = this.mem2ascii();
+          break;
+      }
+    }
+    change_format(format) {
+      if (this.format == format) return;
+      this.format = format;
+      this.change_rep();
+    }
+    set_memory() {
+      var mem = this.memory.replace(/ /g, '').toLowerCase();
+      if (mem.length != 8) {
+        this.memory_error = true;
+      } else if (mem.replace(/[0-9,a-f]/g, '').length > 0) {
+        this.memory_error = true;
+      } else {
+        this.memory = `${mem.slice(0,2)} ${mem.slice(2,4)} ${mem.slice(4,6)} ${mem.slice(6,8)}`;
+        this.change_rep();
+        this.memory_error = false;
+      }
+    }
+    hex2mem(hex) {
+      hex = hex.padStart(8, '0');
+      var hex_array = [];
+      for (var i = 0; i < 4; i++) {
+        hex_array.push(hex.slice(i * 2, (i + 1) * 2))
+      }
+      this.memory = `${hex_array[3]} ${hex_array[2]} ${hex_array[1]} ${hex_array[0]}`
+    }
+    set_uint() {
+      if (this.representation < 0) {
+        this.rep_error = true;
+        return;
+      }
+      var val = parseInt(this.representation);
+      if (isNaN(val)) {
+        this.rep_error = true;
+        return;
+      }
+      var hex = val.toString(16);
+      if (hex.length > 8) {
+        this.rep_error = true;
+        return;
+      }
+      this.hex2mem(hex);
+      this.rep_error = false
+    }
+    set_int() {
+      var val = parseInt(this.representation);
+      if (isNaN(val)) {
+        this.rep_error = true;
+        return;
+      }
+      var hex;
+      if (val < 0) {
+        hex = (Math.pow(2, 4 * 8) + val).toString(16);
+      } else {
+        hex = val.toString(16);
+      }
+      if (hex.length > 8) {
+        this.rep_error = true;
+        return
+      }
+      this.hex2mem(hex);
+      this.rep_error = false;
+    }
+    set_ascii() {
+      var str = this.representation;
+      if (str.length > 4) {
+        this.rep_error = true;
+        return;
+      }
+      str = str.padEnd(4, String.fromCharCode(0));
+      this.memory = str.split("").reduce((mem, char) => mem + ' ' + char.charCodeAt(0).toString(16).padStart(2, '0'), '').trim();
+      this.rep_error = false;
+    }
+    set_asm() {
+      try {
+        var result = this.assembler.asm(this.representation);
+        this.memory = result.reduce((hex, byte) => hex + ' ' + byte.toString(16).padStart(2, '0'), '').trim();
+        this.rep_error = false;
+      } catch(e) {
+        this.rep_error = true;
+      }
+    }
+    set_rep() {
+      switch (this.format) {
+        case "uint":
+          this.set_uint();
+          break;
+        case "int":
+          this.set_int();
+          break;
+        case "ascii":
+          this.set_ascii();
+          break;
+        case "asm":
+          this.set_asm();
+          break;
+      }
+    }
+  }
+  function emulator(mem, format, representation) {
+    start_address = 0x10000;
+    mem_size = 1024;
+    var emulator = new uc.Unicorn(uc.ARCH_ARM, uc.MODE_ARM);
+    emulator.mem_map(this.start_address, this.mem_size, uc.PROT_ALL);
+    return {
+      prog: null,
+      highlight_registers: [],
+      current_program: "sum",
+      start_address: start_address,
+      mem_size: mem_size,
+      word_size: 4,
+      emulator: emulator,
+      memory: [],
+      register_defs: [
+        uc.ARM_REG_R0,
+        uc.ARM_REG_R1,
+        uc.ARM_REG_R2,
+        uc.ARM_REG_R3,
+        uc.ARM_REG_R4,
+        uc.ARM_REG_R5,
+        uc.ARM_REG_R6,
+        uc.ARM_REG_R7,
+        uc.ARM_REG_R8,
+        uc.ARM_REG_R9,
+        uc.ARM_REG_R10,
+        uc.ARM_REG_R11,
+        uc.ARM_REG_R12,
+        uc.ARM_REG_R13,
+        uc.ARM_REG_R14,
+        uc.ARM_REG_PC,
+      ],
+      registers: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      apsr: {
+        N: {
+          current: 0,
+          old: 0,
+          changed: false,
+        },
+        Z: {
+          current: 0,
+          old: 0,
+          changed: false,
+        },
+        C: {
+          current: 0,
+          old: 0,
+          changed: false,
+        },
+        V: {
+          current: 0,
+          old: 0,
+          changed: false,
+        },
+        Q: {
+          current: 0,
+          old: 0,
+          changed: false,
+        },
+      },
+      generate_memory_table: function(mem, format, representation) {
+        var memory = [];
+        for (var i = 0; i < mem.length / this.word_size; i++) {
+          memory.push(new MemoryRow(
+            start_address + i * this.word_size,
+            MemoryRow.format_memory(mem.slice(i * this.word_size, (i + 1) * this.word_size)),
+            format[i],
+            representation[i],
+          ));
+        }
+        return memory
+      },
+      get_apsr: function() {
+        var reg = this.emulator.reg_read_i32(uc.ARM_REG_CPSR);
+        this.apsr.N.old = this.apsr.N.current;
+        this.apsr.N.current = 1 & (reg >>> 31);
+        this.apsr.N.changed = this.apsr.N.current != this.apsr.N.old;
+        this.apsr.Z.old = this.apsr.Z.current;
+        this.apsr.Z.current = 1 & (reg >>> 30);
+        this.apsr.Z.changed = this.apsr.Z.current != this.apsr.Z.old;
+        this.apsr.C.old = this.apsr.C.current;
+        this.apsr.C.current = 1 & (reg >>> 29);
+        this.apsr.C.changed = this.apsr.C.current != this.apsr.C.old;
+        this.apsr.V.old = this.apsr.V.current;
+        this.apsr.V.current = 1 & (reg >>> 28);
+        this.apsr.V.changed = this.apsr.V.current != this.apsr.V.old;
+        this.apsr.Q.old = this.apsr.Q.current;
+        this.apsr.Q.current = 1 & (reg >>> 27);
+        this.apsr.Q.changed = this.apsr.Q.current != this.apsr.Q.old;
+      },
+      set_bit: function(reg, val, bit) {
+        if (val == 1) {
+          return reg | (1 << bit);
+        } else {
+          return reg & ~(1 << bit);
+        }
+      },
+      set_apsr: function() {
+        var reg = this.emulator.reg_read_i32(uc.ARM_REG_CPSR);
+        reg = this.set_bit(reg, this.apsr.N.current, 31);
+        reg = this.set_bit(reg, this.apsr.Z.current, 30);
+        reg = this.set_bit(reg, this.apsr.C.current, 29);
+        reg = this.set_bit(reg, this.apsr.V.current, 28);
+        reg = this.set_bit(reg, this.apsr.Q.current, 27);
+        this.emulator.reg_write_i32(uc.ARM_REG_CPSR, reg);
+      },
+      get_registers: function() {
+        var old_registers = this.registers;
+        this.registers = this.register_defs
+          .map(reg => this.emulator.reg_read_i32(reg))
+          .map(val => val < 0 ? Math.pow(2, 32) + val : val)
+          .map(val => val.toString(16).padStart(8, '0'));
+        this.highlight_registers = this.registers.map((val, i) => val != old_registers[i]);
+      },
+      update_memory: function() {
+        var mem = this.emulator.mem_read(this.start_address, this.word_size * this.memory.length);
+        for (var i = 0; i < this.memory.length; i++) {
+          var row_mem = MemoryRow.format_memory(mem.slice(i * this.word_size, (i + 1) * this.word_size));
+          this.memory[i].highlight = false;
+          if (row_mem != this.memory[i].memory) {
+            this.memory[i].memory = row_mem,
+            this.memory[i].change_rep();
+            this.memory[i].highlight = true;
+          }
+        }
+      },
+      set_registers: function() {
+        this.registers.forEach((reg, ind) => this.emulator.reg_write_i32(this.register_defs[ind], parseInt(reg, 16)));
+      },
+      set_mem: function() {
+        this.emulator.mem_write(
+          this.start_address,
+          this.memory.reduce(
+            (mem, row) => mem.concat(row.memory.split(' ').map(byte => parseInt(byte, 16))),
+            []
+          )
+        );
+      },
+      cycle: function() {
+        this.set_mem();
+        this.set_registers();
+        this.set_apsr();
+        this.emulator.emu_start(parseInt(this.registers[15], 16), this.start_address + this.word_size * this.words_used, 0, 1);
+        this.get_registers();
+        this.update_memory();
+        this.get_apsr()
+      },
+      load_default: function() {
+        var url = new URL(window.location.href);
+        if (url.searchParams.has("prog")) {
+          this.load(url.searchParams.get("prog"));
+        } else {
+          this.load("sum");
+        }
+      },
+      load: function(progKeyOrPath) {
+        var progPath = PROGRAM_PATHS[progKeyOrPath] || progKeyOrPath;
+        this.current_program = PROGRAM_PATHS[progKeyOrPath] ? progKeyOrPath : progKeyOrPath;
+        var that = this;
+        fetch(progPath)
+          .then(function(resp) {
+            return resp.json();
+          })
+          .then(function(data) {
+            that.prog = data;
+            that.reset();
+          })
+          .catch(function(err) {
+            console.error("Failed to load program", progPath, err);
+          });
+      },
+      reset: function() {
+        this.memory = this.generate_memory_table(this.prog.mem, this.prog.format, this.prog.representation);
+        this.words_used = this.prog.mem.length / this.word_size;
+        this.register_defs.forEach((reg) => this.emulator.reg_write_i32(reg, 0));
+        this.emulator.reg_write_i32(uc.ARM_REG_CPSR, 0);
+        this.emulator.reg_write_i32(uc.ARM_REG_PC, this.prog.prog_start);
+        this.set_mem();
+        this.get_registers();
+        this.get_registers();
+        this.get_apsr();
+        this.get_apsr();
+      }
+    }
+  }
+</script>
+{% endblock %}
+{% block body %}
+<h1>ARM emulator</h1>
+<p>This emulator is a virtual paper computer for section 1.6 (<a href="/yp">rtcbook.org/yp</a>). It runs a program one instruction at a time and shows the memory, the registers and the APSR flags after each instruction. Values that changed are highlighted. You can edit any memory word, as hexadecimal bytes or in the interpretation column, and any register.</p>
+<p>Press <strong>Cycle</strong>, or <kbd>Enter</kbd> or <kbd>Space</kbd>, to run the next instruction. <strong>Reset</strong> reloads the program.</p>
+
+<div x-data="emulator()" x-init="load_default()" @keydown.enter.window="emu_key($event, $data)" @keydown.space.window="emu_key($event, $data)">
+  <div class="emu-controls">
+    <button type="button" class="emu-btn" @click="cycle()">Cycle</button>
+    <button type="button" class="emu-btn secondary" @click="reset()">Reset</button>
+    <label>Program:
+      <select @change="load($event.target.value)" x-model="current_program">
+        <option value="sum">Sum</option>
+        <option value="fibonacci">Fibonacci</option>
+      </select>
+    </label>
+  </div>
+  <div class="emu-grid">
+    <section>
+      <h2>Memory</h2>
+      <div class="emu-row head">
+        <span class="emu-pc"></span>
+        <span class="emu-addr">Address</span>
+        <span class="emu-mem">Contents</span>
+        <span class="emu-fmt">Format</span>
+        <span class="emu-rep">Interpretation</span>
+      </div>
+      <template x-for="row in memory" :key="row.address">
+        <div class="emu-row">
+          <span class="emu-pc" x-text="row.address == parseInt(registers[15], 16) ? '→' : ''"></span>
+          <span class="emu-addr" x-text="`0x${row.address.toString(16)}`"></span>
+          <input class="emu-mem" :class="{ bad: row.memory_error, changed: row.highlight }" @keyup="row.set_memory()" type="text" x-model="row.memory" :aria-label="`Contents at 0x${row.address.toString(16)}`">
+          <select class="emu-fmt" @change="row.change_format($event.target.value)" :aria-label="`Format at 0x${row.address.toString(16)}`">
+            <option value="asm" :selected="row.format == 'asm'">Assembly</option>
+            <option value="int" :selected="row.format == 'int'">Signed int</option>
+            <option value="uint" :selected="row.format == 'uint'">Unsigned int</option>
+            <option value="ascii" :selected="row.format == 'ascii'">ASCII</option>
+          </select>
+          <input class="emu-rep" :class="{ bad: row.rep_error, changed: row.highlight }" @keyup="row.set_rep()" type="text" x-model="row.representation" :aria-label="`Interpretation at 0x${row.address.toString(16)}`">
+        </div>
+      </template>
+    </section>
+    <section>
+      <h2>Registers</h2>
+      <template x-for="(reg, index) in registers" :key="index">
+        <div class="emu-row">
+          <span class="emu-reg-name" x-text="index == 15 ? 'PC' : `R${index}`"></span>
+          <input class="emu-reg" :class="{ bad: String(reg).replace(/[0-9a-f]/g, '').length > 0, changed: highlight_registers[index] }" type="text" x-model="registers[index]" :aria-label="index == 15 ? 'PC' : `R${index}`">
+        </div>
+      </template>
+    </section>
+    <section>
+      <h2>APSR</h2>
+      <template x-for="reg in Object.keys(apsr)">
+        <div class="emu-row">
+          <span class="emu-reg-name" x-text="reg"></span>
+          <input class="emu-flag" type="text" x-model="apsr[reg].current" :class="{ bad: apsr[reg].current != 0 && apsr[reg].current != 1, changed: apsr[reg].changed }" :aria-label="reg">
+        </div>
+      </template>
+    </section>
+  </div>
+</div>
+{% endblock %}
